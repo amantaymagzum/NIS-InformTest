@@ -6,7 +6,7 @@
   <meta name="color-scheme" content="light">
   <title>Тест по информационной безопасности</title>
   <link rel="stylesheet" href="./styles.css">
-  <script src="./config.js" defer></script>
+  <script src="./questions.js" defer></script>
   <script src="./app.js" defer></script>
 </head>
 <body>
@@ -25,9 +25,8 @@
         </label>
         <label for="student-class">
           Класс
-          <input id="student-class" maxlength="16" autocomplete="off" placeholder="7А" required>
+          <input id="student-class" placeholder="7А" maxlength="16" autocomplete="off" required>
         </label>
-        <p class="form-message" id="start-message" role="alert" hidden></p>
         <div class="actions">
           <button type="submit">Начать</button>
         </div>
@@ -55,13 +54,9 @@
     <section class="panel" id="result-screen" aria-labelledby="result-title" hidden>
       <h1 id="result-title" tabindex="-1">Тест завершён</h1>
       <p class="result-student" id="result-student"></p>
-      <div class="result" id="result-content" hidden>
+      <div class="result">
         <span class="result-label">Правильные ответы</span>
         <p class="score" id="result-score"></p>
-      </div>
-      <p class="form-message" id="result-message" role="alert" hidden></p>
-      <div class="actions" id="retry-actions" hidden>
-        <button id="retry-button" type="button">Повторить сохранение</button>
       </div>
     </section>
   </main>
