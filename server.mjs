@@ -4,15 +4,18 @@ import { createServer } from 'node:http';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { fileURLToPath } from 'node:url';
+import { createGitHubResults } from './github-results.mjs';
 
 const dataDir = process.env.QUIZ_DATA_DIR || fileURLToPath(new URL('./data/', import.meta.url));
 const port = Number(process.env.PORT || process.env.QUIZ_PORT || 8080);
 const secureCookies = process.env.QUIZ_HTTPS === '1';
+const pagesOrigin = process.env.QUIZ_PAGES_ORIGIN;
 const teacherPassword = process.env.QUIZ_TEACHER_PASSWORD;
 const sessionSeconds = 8 * 60 * 60;
 const loginWindow = 60_000;
 const maxLoginFailures = 10;
 const bodyLimit = 16_384;
+const apiMethods = new Map([['/api/quiz', 'GET'], ['/api/results', 'POST']]);
 
 if (!teacherPassword || teacherPassword.length < 16) {
   throw new Error('Задайте QUIZ_TEACHER_PASSWORD длиной от 16 символов.');
@@ -36,6 +39,9 @@ if (bank.length !== 60 || Object.keys(answerKey).length !== bank.length || bank.
 const sha256 = (text) => createHash('sha256').update(text).digest('hex');
 const quizVersion = sha256(bankFile);
 const passwordDigest = Buffer.from(sha256(teacherPassword), 'hex');
+const githubRepo = process.env.QUIZ_GITHUB_REPO;
+const githubToken = process.env.QUIZ_GITHUB_TOKEN;
+const githubResults = githubRepo || githubToken ? await createGitHubResults(githubRepo || '', githubToken) : null;
 
 mkdirSync(dataDir, { recursive: true, mode: 0o700 });
 const db = new DatabaseSync(join(dataDir, 'results.sqlite3'));
@@ -86,8 +92,12 @@ const publicFiles = new Map([
   ['/app.js', ['app.js', 'text/javascript; charset=utf-8']],
   ['/styles.css', ['styles.css', 'text/css; charset=utf-8']],
 ].map(([path, [file, type]]) => [
-  path, [readFileSync(new URL(`./public/${file}`, import.meta.url)), type],
+  path, [readFileSync(new URL(`./docs/${file}`, import.meta.url)), type],
 ]));
+publicFiles.set('/config.js', [
+  'globalThis.QUIZ_API_ORIGIN = globalThis.location.origin;',
+  'text/javascript; charset=utf-8',
+]);
 
 class RequestError extends Error {
   constructor(status, message) {
@@ -201,7 +211,7 @@ async function saveResult(req, res) {
 
   const answerEntries = Object.entries(answers).sort(([left], [right]) => left.localeCompare(right));
   const fingerprint = sha256(JSON.stringify([version, name, className, answerEntries]));
-  let saved = findResult.get(attemptId);
+  let saved = githubResults ? await githubResults.find(attemptId) : findResult.get(attemptId);
   if (!saved) {
     if (version !== quizVersion) {
       throw new RequestError(409, 'Вопросы обновились. Закрой вкладку и открой тест заново.');
@@ -212,8 +222,16 @@ async function saveResult(req, res) {
       throw new RequestError(400, 'Для сохранения нужен один допустимый ответ на каждый вопрос.');
     }
     const score = bank.filter(({ id }) => answerKey[id] === answers[id]).length;
-    insertResult.run(attemptId, fingerprint, name, className, new Date().toISOString(), score, bank.length);
-    saved = findResult.get(attemptId);
+    const completedAt = new Date().toISOString();
+    if (githubResults) {
+      saved = await githubResults.save({
+        attempt_id: attemptId, submission_hash: fingerprint, student_name: name, class_name: className,
+        completed_at: completedAt, score, total: bank.length,
+      });
+    } else {
+      insertResult.run(attemptId, fingerprint, name, className, completedAt, score, bank.length);
+      saved = findResult.get(attemptId);
+    }
   }
   if (saved.submission_hash !== fingerprint) {
     throw new RequestError(409, 'Этот результат уже сохранён с другими ответами.');
@@ -291,15 +309,15 @@ const dateFormat = new Intl.DateTimeFormat('ru-RU', {
   timeZone: 'Asia/Almaty', dateStyle: 'short', timeStyle: 'medium', hourCycle: 'h23',
 });
 
-function showJournal(res, currentClass, results) {
-  const options = listClasses.all().map(({ class_name }) =>
+function showJournal(res, currentClass, results, classes) {
+  const options = classes.map(({ class_name }) =>
     `<option value="${escapeHtml(class_name)}"${class_name === currentClass ? ' selected' : ''}>${escapeHtml(class_name)}</option>`
   ).join('');
   const rows = results.map((row) => `<tr>
     <td>${escapeHtml(row.student_name)}</td>
     <td>${escapeHtml(row.class_name)}</td>
     <td>${escapeHtml(dateFormat.format(new Date(row.completed_at)))}</td>
-    <td>${row.score} из ${row.total}</td>
+    <td>${escapeHtml(row.score)} из ${escapeHtml(row.total)}</td>
   </tr>`).join('');
   const exportUrl = currentClass ? `/teacher/results.csv?class=${encodeURIComponent(currentClass)}` : '/teacher/results.csv';
 
@@ -331,9 +349,12 @@ function sendCsv(res, results) {
   const rows = results.map((row) => [
     row.student_name, row.class_name, dateFormat.format(new Date(row.completed_at)), row.score, row.total,
   ]);
-  const csv = [columns, ...rows].map((row) =>
-    row.map((value) => '"' + String(value).replaceAll('"', '""') + '"').join(';')
-  ).join('\r\n');
+  const cell = (value) => {
+    const text = String(value);
+    const safeText = /^[=+\-@\t\r\n]/.test(text.trimStart()) ? "'" + text : text;
+    return '"' + safeText.replaceAll('"', '""') + '"';
+  };
+  const csv = [columns, ...rows].map((row) => row.map(cell).join(';')).join('\r\n');
   send(res, 200, 'text/csv; charset=utf-8', '\uFEFF' + csv + '\r\n', {
     'Content-Disposition': 'attachment; filename="quiz-results.csv"',
   });
@@ -341,6 +362,25 @@ function sendCsv(res, results) {
 
 async function route(req, res) {
   const { pathname, searchParams } = new URL(req.url, 'http://localhost');
+  const apiMethod = apiMethods.get(pathname);
+  if (apiMethod) {
+    const origin = req.headers.origin;
+    const fromPages = Boolean(pagesOrigin && origin === pagesOrigin);
+    res.setHeader('Vary', 'Origin');
+    if (fromPages) res.setHeader('Access-Control-Allow-Origin', pagesOrigin);
+    if (req.method === 'OPTIONS') {
+      if (!fromPages || req.headers['access-control-request-method'] !== apiMethod) {
+        throw new RequestError(403, 'Адрес страницы не разрешён для этого запроса.');
+      }
+      send(res, 204, 'text/plain; charset=utf-8', '', {
+        'Access-Control-Allow-Methods': apiMethod,
+        'Access-Control-Allow-Headers': 'Content-Type',
+      });
+      return;
+    }
+    if (origin && !fromPages) checkFormOrigin(req);
+  }
+
   if (req.method === 'GET' && publicFiles.has(pathname)) {
     const [body, type] = publicFiles.get(pathname);
     send(res, 200, type, body);
@@ -378,8 +418,16 @@ async function route(req, res) {
       return;
     }
     const currentClass = searchParams.get('class') || '';
-    const results = currentClass ? listClassResults.all(currentClass) : listResults.all();
-    if (pathname === '/teacher') showJournal(res, currentClass, results);
+    const githubRows = githubResults ? await githubResults.list() : null;
+    const results = githubRows
+      ? githubRows.filter((row) => !currentClass || row.class_name === currentClass)
+      : currentClass ? listClassResults.all(currentClass) : listResults.all();
+    if (pathname === '/teacher') {
+      const classes = githubRows
+        ? [...new Set(githubRows.map((row) => row.class_name))].sort().map((class_name) => ({ class_name }))
+        : listClasses.all();
+      showJournal(res, currentClass, results, classes);
+    }
     else sendCsv(res, results);
     return;
   }

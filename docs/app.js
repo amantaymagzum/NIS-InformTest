@@ -21,6 +21,21 @@ const resultContent = byId('result-content');
 const resultMessage = byId('result-message');
 const retryActions = byId('retry-actions');
 
+function resolveApiOrigin() {
+  try {
+    const url = new URL(globalThis.QUIZ_API_ORIGIN);
+    if (url.href !== url.origin + '/') return null;
+    if (url.protocol === 'https:' || (url.protocol === 'http:' && url.origin === location.origin)) {
+      return url.origin;
+    }
+  } catch {
+    // The GitHub Pages configuration has not been filled in.
+  }
+  return null;
+}
+
+const apiOrigin = resolveApiOrigin();
+
 function readAttempt() {
   try {
     const saved = JSON.parse(sessionStorage.getItem(storageKey));
@@ -46,7 +61,7 @@ function saveAttempt() {
 }
 
 async function api(path, init) {
-  const response = await fetch(path, init);
+  const response = await fetch(new URL(path, apiOrigin), { credentials: 'omit', ...init });
   let body;
   try {
     body = await response.json();
@@ -209,5 +224,8 @@ answerForm.addEventListener('submit', (event) => {
 });
 
 byId('retry-button').addEventListener('click', finish);
-if (attempt?.answers.length === total) finish();
+if (!apiOrigin) {
+  startButton.disabled = true;
+  showMessage(startMessage, 'Сайт ещё подключается к серверу результатов. Обратись к учителю.');
+} else if (attempt?.answers.length === total) finish();
 else if (attempt) showQuestion();
